@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, RefreshCw, Cloud, CloudCheck, CloudOff, Share2 } from 'lucide-react';
-import { fetchFromCloud, saveToCloud, getSyncCode, setSyncCode, CloudPayload } from './utils/cloudSync';
+import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, RefreshCw } from 'lucide-react';
+import { subscribeToCloudData, syncStateToCloud, clearCloudData, CloudPayload } from './utils/cloudSync';
 
 interface Task {
   id: string;
@@ -22,21 +22,6 @@ export default function App() {
 
   // Selected date for viewing/adding To-Do list
   const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
-
-  // Cloud Sync Code State (detects ?sync=URL_PARAM or uses default)
-  const [syncCode, setSyncCodeState] = useState<string>(() => {
-    const urlParams = new URLSearchParams(window.location.search);
-    const paramSync = urlParams.get('sync');
-    if (paramSync) {
-      setSyncCode(paramSync);
-      return paramSync;
-    }
-    return getSyncCode();
-  });
-
-  const [syncStatus, setSyncStatus] = useState<'synced' | 'syncing' | 'offline'>('synced');
-  const [lastSyncedTime, setLastSyncedTime] = useState<string>('');
-  const [showSyncSettings, setShowSyncSettings] = useState<boolean>(false);
 
   // Data States
   const [tasks, setTasks] = useState<Task[]>(() => {
@@ -76,76 +61,46 @@ export default function App() {
   const [newLongGoalTitle, setNewLongGoalTitle] = useState('');
   const [newLongGoalDate, setNewLongGoalDate] = useState('');
 
-  const isInitialMount = useRef(true);
+  const isUpdatingFromCloud = useRef(false);
 
-  // Local storage backup save
+  // Real-Time Cloud Listener: Listens for incoming changes from any device (laptop, mobile, tablet)
   useEffect(() => {
-    localStorage.setItem('simple_todo_tasks', JSON.stringify(tasks));
-  }, [tasks]);
+    const unsubscribe = subscribeToCloudData((cloudData: CloudPayload) => {
+      isUpdatingFromCloud.current = true;
 
-  useEffect(() => {
-    localStorage.setItem('simple_short_goals', JSON.stringify(shortGoals));
-  }, [shortGoals]);
+      setTasks(cloudData.tasks || []);
+      setShortGoals(cloudData.shortGoals || []);
+      setLongGoals(cloudData.longGoals || []);
 
-  useEffect(() => {
-    localStorage.setItem('simple_long_goals', JSON.stringify(longGoals));
-  }, [longGoals]);
+      localStorage.setItem('simple_todo_tasks', JSON.stringify(cloudData.tasks || []));
+      localStorage.setItem('simple_short_goals', JSON.stringify(cloudData.shortGoals || []));
+      localStorage.setItem('simple_long_goals', JSON.stringify(cloudData.longGoals || []));
 
-  // Push updates to Cloud
-  const pushToCloud = async (currentTasks: Task[], currentShort: Goal[], currentLong: Goal[]) => {
-    setSyncStatus('syncing');
-    const payload: CloudPayload = {
-      tasks: currentTasks,
-      shortGoals: currentShort,
-      longGoals: currentLong,
-      updatedAt: new Date().toISOString()
+      setTimeout(() => {
+        isUpdatingFromCloud.current = false;
+      }, 300);
+    });
+
+    return () => {
+      if (unsubscribe) unsubscribe();
     };
+  }, []);
 
-    const success = await saveToCloud(syncCode, payload);
-    if (success) {
-      setSyncStatus('synced');
-      setLastSyncedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-    } else {
-      setSyncStatus('offline');
+  // Sync state changes to Cloud Database whenever tasks or goals change locally
+  const pushLocalChangesToCloud = (updatedTasks: Task[], updatedShort: Goal[], updatedLong: Goal[]) => {
+    localStorage.setItem('simple_todo_tasks', JSON.stringify(updatedTasks));
+    localStorage.setItem('simple_short_goals', JSON.stringify(updatedShort));
+    localStorage.setItem('simple_long_goals', JSON.stringify(updatedLong));
+
+    if (!isUpdatingFromCloud.current) {
+      syncStateToCloud({
+        tasks: updatedTasks,
+        shortGoals: updatedShort,
+        longGoals: updatedLong,
+        updatedAt: new Date().toISOString()
+      });
     }
   };
-
-  // Pull updates from Cloud
-  const pullFromCloud = async () => {
-    setSyncStatus('syncing');
-    const cloudData = await fetchFromCloud(syncCode);
-    if (cloudData) {
-      if (Array.isArray(cloudData.tasks)) setTasks(cloudData.tasks);
-      if (Array.isArray(cloudData.shortGoals)) setShortGoals(cloudData.shortGoals);
-      if (Array.isArray(cloudData.longGoals)) setLongGoals(cloudData.longGoals);
-      setSyncStatus('synced');
-      setLastSyncedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
-    } else {
-      setSyncStatus('synced'); // default
-    }
-  };
-
-  // Initial cloud fetch on startup
-  useEffect(() => {
-    pullFromCloud();
-  }, [syncCode]);
-
-  // Auto-sync polling every 8 seconds across devices
-  useEffect(() => {
-    const interval = setInterval(() => {
-      pullFromCloud();
-    }, 8000);
-    return () => clearInterval(interval);
-  }, [syncCode]);
-
-  // Auto-push changes when state updates (skipping initial render)
-  useEffect(() => {
-    if (isInitialMount.current) {
-      isInitialMount.current = false;
-    } else {
-      pushToCloud(tasks, shortGoals, longGoals);
-    }
-  }, [tasks, shortGoals, longGoals]);
 
   // Handlers for Tasks
   const handleAddTask = (e: React.FormEvent) => {
@@ -161,16 +116,19 @@ export default function App() {
     const updated = [newTask, ...tasks];
     setTasks(updated);
     setNewTaskTitle('');
+    pushLocalChangesToCloud(updated, shortGoals, longGoals);
   };
 
   const toggleTask = (id: string) => {
     const updated = tasks.map(t => t.id === id ? { ...t, completed: !t.completed } : t);
     setTasks(updated);
+    pushLocalChangesToCloud(updated, shortGoals, longGoals);
   };
 
   const deleteTask = (id: string) => {
     const updated = tasks.filter(t => t.id !== id);
     setTasks(updated);
+    pushLocalChangesToCloud(updated, shortGoals, longGoals);
   };
 
   // Handlers for Short Goals
@@ -187,16 +145,19 @@ export default function App() {
     setShortGoals(updated);
     setNewShortGoalTitle('');
     setNewShortGoalDate('');
+    pushLocalChangesToCloud(tasks, updated, longGoals);
   };
 
   const toggleShortGoal = (id: string) => {
     const updated = shortGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
     setShortGoals(updated);
+    pushLocalChangesToCloud(tasks, updated, longGoals);
   };
 
   const deleteShortGoal = (id: string) => {
     const updated = shortGoals.filter(g => g.id !== id);
     setShortGoals(updated);
+    pushLocalChangesToCloud(tasks, updated, longGoals);
   };
 
   // Handlers for Long Goals
@@ -213,38 +174,24 @@ export default function App() {
     setLongGoals(updated);
     setNewLongGoalTitle('');
     setNewLongGoalDate('');
+    pushLocalChangesToCloud(tasks, shortGoals, updated);
   };
 
   const toggleLongGoal = (id: string) => {
     const updated = longGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
     setLongGoals(updated);
+    pushLocalChangesToCloud(tasks, shortGoals, updated);
   };
 
   const deleteLongGoal = (id: string) => {
     const updated = longGoals.filter(g => g.id !== id);
     setLongGoals(updated);
-  };
-
-  // Change Sync Code Handler
-  const handleSaveSyncCode = (newCode: string) => {
-    const trimmed = newCode.trim();
-    if (!trimmed) return;
-    setSyncCode(trimmed);
-    setSyncCodeState(trimmed);
-    setShowSyncSettings(false);
-  };
-
-  // Copy Mobile Share Link
-  const handleCopyShareLink = () => {
-    const shareUrl = `${window.location.origin}${window.location.pathname}?sync=${encodeURIComponent(syncCode)}`;
-    navigator.clipboard.writeText(shareUrl);
-    alert(`Copied Cloud Sync Link!\n\nOpen this link on your mobile phone to view and sync data in real time:\n\n${shareUrl}`);
+    pushLocalChangesToCloud(tasks, shortGoals, updated);
   };
 
   // Backup Data Download
   const handleExportBackup = () => {
     const backup = {
-      syncCode,
       tasks,
       shortGoals,
       longGoals,
@@ -259,16 +206,16 @@ export default function App() {
     a.remove();
   };
 
-  // Clear Data
+  // Clear Data (Clears both Cloud Database AND Local Storage)
   const handleClearAll = () => {
-    if (window.confirm("Are you sure you want to clear all tasks and goals from cloud and local storage?")) {
+    if (window.confirm("Are you sure you want to clear all tasks and goals? This will clear data across all your devices.")) {
       setTasks([]);
       setShortGoals([]);
       setLongGoals([]);
       localStorage.removeItem('simple_todo_tasks');
       localStorage.removeItem('simple_short_goals');
       localStorage.removeItem('simple_long_goals');
-      pushToCloud([], [], []);
+      clearCloudData();
     }
   };
 
@@ -298,93 +245,16 @@ export default function App() {
             Daily Productivity Dashboard
           </h1>
           <p className="text-sm text-gray-500 mt-1">
-            Simple & convenient task and goal tracking system with real-time cloud sync.
+            Simple & convenient task and goal tracking system.
           </p>
         </div>
 
-        {/* Cloud Sync Status Controls */}
-        <div className="flex flex-wrap items-center gap-2">
-          
-          {/* Real-time Sync Status Pill */}
-          <div 
-            onClick={() => setShowSyncSettings(!showSyncSettings)}
-            className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-gray-200 bg-gray-50 hover:bg-gray-100 cursor-pointer text-xs font-semibold transition"
-            title="Click to view or change Cloud Sync Code"
-          >
-            {syncStatus === 'syncing' ? (
-              <RefreshCw className="w-3.5 h-3.5 text-blue-600 animate-spin" />
-            ) : syncStatus === 'synced' ? (
-              <CloudCheck className="w-3.5 h-3.5 text-green-600" />
-            ) : (
-              <CloudOff className="w-3.5 h-3.5 text-red-500" />
-            )}
-            <span>
-              {syncStatus === 'syncing' ? 'Syncing Cloud...' : syncStatus === 'synced' ? 'Cloud Synced' : 'Offline'}
-            </span>
-          </div>
-
-          {/* Sync Now Button */}
-          <button
-            onClick={pullFromCloud}
-            className="flex items-center space-x-1 px-3 py-1.5 rounded-lg border border-gray-300 hover:bg-gray-50 text-xs font-semibold text-gray-700 transition"
-            title="Sync latest data from cloud"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Sync Now</span>
-          </button>
-
-          {/* Mobile Share Link Button */}
-          <button
-            onClick={handleCopyShareLink}
-            className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-black text-white text-xs font-semibold hover:bg-gray-800 transition"
-            title="Copy link to sync with Mobile Phone"
-          >
-            <Share2 className="w-3.5 h-3.5" />
-            <span>Mobile Sync</span>
-          </button>
-
+        {/* Current Date Display */}
+        <div className="flex items-center space-x-2 bg-gray-50 px-4 py-2 rounded-lg border border-gray-200 text-sm font-semibold text-gray-700">
+          <Calendar className="w-4 h-4 text-gray-600" />
+          <span>Today: {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</span>
         </div>
       </header>
-
-      {/* Cloud Sync Code Settings Modal */}
-      {showSyncSettings && (
-        <div className="p-4 rounded-xl bg-gray-50 border border-gray-300 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-gray-900 flex items-center space-x-1.5">
-              <Cloud className="w-4 h-4 text-black" />
-              <span>Real-Time Cloud Sync Settings</span>
-            </h3>
-            <button onClick={() => setShowSyncSettings(false)} className="text-xs text-gray-500 hover:text-black">
-              ✕ Close
-            </button>
-          </div>
-          <p className="text-xs text-gray-600">
-            Use the same <strong>Sync Code</strong> on your laptop and mobile phone to share and sync your tasks in real time across devices.
-          </p>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              defaultValue={syncCode}
-              id="syncCodeInput"
-              className="flex-1 px-3 py-1.5 text-xs border border-gray-300 rounded-md font-mono focus:outline-none focus:ring-1 focus:ring-black"
-            />
-            <button
-              onClick={() => {
-                const el = document.getElementById('syncCodeInput') as HTMLInputElement;
-                if (el) handleSaveSyncCode(el.value);
-              }}
-              className="px-4 py-1.5 bg-black text-white text-xs font-semibold rounded-md hover:bg-gray-800"
-            >
-              Set Sync Code
-            </button>
-          </div>
-          {lastSyncedTime && (
-            <p className="text-[11px] text-gray-400">
-              Last synced with Cloud at: {lastSyncedTime}
-            </p>
-          )}
-        </div>
-      )}
 
       {/* SECTION 1: TO-DO LIST */}
       <section className="card space-y-6">
@@ -675,7 +545,7 @@ export default function App() {
       {/* Footer & Data Controls */}
       <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-4 border-t border-gray-200 text-xs text-gray-500">
         <div>
-          <span>Daily Productivity Dashboard • Cloud Real-Time Sync Active (Code: <code className="font-mono bg-gray-100 px-1 py-0.5 rounded">{syncCode}</code>)</span>
+          <span>Daily Productivity Dashboard • Live Cloud Real-Time Sync Active</span>
         </div>
 
         <div className="flex items-center space-x-3">
