@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, Share2, RefreshCw, Check } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, RefreshCw } from 'lucide-react';
+import { fetchCloudData, saveCloudData, clearCloudData, CloudPayload } from './utils/cloudSync';
 
 interface Task {
   id: string;
@@ -22,34 +23,7 @@ export default function App() {
   // Selected date for viewing/adding To-Do list
   const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
 
-  // Check URL parameters for shared data sync (?data=...)
-  useEffect(() => {
-    const urlParams = new URLSearchParams(window.location.search);
-    const dataParam = urlParams.get('data');
-    if (dataParam) {
-      try {
-        const decoded = JSON.parse(decodeURIComponent(atob(dataParam)));
-        if (decoded && Array.isArray(decoded.tasks)) {
-          setTasks(decoded.tasks);
-          localStorage.setItem('simple_todo_tasks', JSON.stringify(decoded.tasks));
-        }
-        if (decoded && Array.isArray(decoded.shortGoals)) {
-          setShortGoals(decoded.shortGoals);
-          localStorage.setItem('simple_short_goals', JSON.stringify(decoded.shortGoals));
-        }
-        if (decoded && Array.isArray(decoded.longGoals)) {
-          setLongGoals(decoded.longGoals);
-          localStorage.setItem('simple_long_goals', JSON.stringify(decoded.longGoals));
-        }
-        // Clean URL after import
-        window.history.replaceState({}, document.title, window.location.pathname);
-      } catch (e) {
-        console.error('Error importing URL data:', e);
-      }
-    }
-  }, []);
-
-  // Data States from localStorage
+  // Data States
   const [tasks, setTasks] = useState<Task[]>(() => {
     try {
       const saved = localStorage.getItem('simple_todo_tasks');
@@ -87,20 +61,69 @@ export default function App() {
   const [newLongGoalTitle, setNewLongGoalTitle] = useState('');
   const [newLongGoalDate, setNewLongGoalDate] = useState('');
 
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const isSaving = useRef(false);
 
-  // Auto-save to localStorage
-  useEffect(() => {
-    localStorage.setItem('simple_todo_tasks', JSON.stringify(tasks));
-  }, [tasks]);
+  // Sync from Master Cloud Database
+  const pullFromCloud = async () => {
+    if (isSaving.current) return;
+    setIsSyncing(true);
+    const cloud = await fetchCloudData();
+    if (cloud) {
+      setTasks(cloud.tasks || []);
+      setShortGoals(cloud.shortGoals || []);
+      setLongGoals(cloud.longGoals || []);
 
-  useEffect(() => {
-    localStorage.setItem('simple_short_goals', JSON.stringify(shortGoals));
-  }, [shortGoals]);
+      localStorage.setItem('simple_todo_tasks', JSON.stringify(cloud.tasks || []));
+      localStorage.setItem('simple_short_goals', JSON.stringify(cloud.shortGoals || []));
+      localStorage.setItem('simple_long_goals', JSON.stringify(cloud.longGoals || []));
+    }
+    setIsSyncing(false);
+  };
 
+  // Initial Load & Automatic Background Sync (every 5 seconds & on window focus)
   useEffect(() => {
-    localStorage.setItem('simple_long_goals', JSON.stringify(longGoals));
-  }, [longGoals]);
+    pullFromCloud();
+
+    // Poll every 5 seconds
+    const interval = setInterval(() => {
+      pullFromCloud();
+    }, 5000);
+
+    // Sync when user switches back to browser tab / unlocks phone
+    const handleFocus = () => {
+      pullFromCloud();
+    };
+
+    window.addEventListener('focus', handleFocus);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, []);
+
+  // Helper to update local state and push immediately to Cloud Database
+  const updateAndSave = (newTasks: Task[], newShort: Goal[], newLong: Goal[]) => {
+    isSaving.current = true;
+    setTasks(newTasks);
+    setShortGoals(newShort);
+    setLongGoals(newLong);
+
+    localStorage.setItem('simple_todo_tasks', JSON.stringify(newTasks));
+    localStorage.setItem('simple_short_goals', JSON.stringify(newShort));
+    localStorage.setItem('simple_long_goals', JSON.stringify(newLong));
+
+    saveCloudData({
+      tasks: newTasks,
+      shortGoals: newShort,
+      longGoals: newLong
+    }).then(() => {
+      setTimeout(() => {
+        isSaving.current = false;
+      }, 500);
+    });
+  };
 
   // Handlers for Tasks
   const handleAddTask = (e: React.FormEvent) => {
@@ -113,16 +136,19 @@ export default function App() {
       priority: newTaskPriority,
       completed: false
     };
-    setTasks([newTask, ...tasks]);
+    const updated = [newTask, ...tasks];
+    updateAndSave(updated, shortGoals, longGoals);
     setNewTaskTitle('');
   };
 
   const toggleTask = (id: string) => {
-    setTasks(tasks.map(t => t.id === id ? { ...t, completed: !t.completed } : t));
+    const updated = tasks.map(t => t.id === id ? { ...t, completed: !t.completed } : t);
+    updateAndSave(updated, shortGoals, longGoals);
   };
 
   const deleteTask = (id: string) => {
-    setTasks(tasks.filter(t => t.id !== id));
+    const updated = tasks.filter(t => t.id !== id);
+    updateAndSave(updated, shortGoals, longGoals);
   };
 
   // Handlers for Short Goals
@@ -135,17 +161,20 @@ export default function App() {
       targetDate: newShortGoalDate || '2026-12-31',
       completed: false
     };
-    setShortGoals([...shortGoals, newGoal]);
+    const updated = [...shortGoals, newGoal];
+    updateAndSave(tasks, updated, longGoals);
     setNewShortGoalTitle('');
     setNewShortGoalDate('');
   };
 
   const toggleShortGoal = (id: string) => {
-    setShortGoals(shortGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g));
+    const updated = shortGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
+    updateAndSave(tasks, updated, longGoals);
   };
 
   const deleteShortGoal = (id: string) => {
-    setShortGoals(shortGoals.filter(g => g.id !== id));
+    const updated = shortGoals.filter(g => g.id !== id);
+    updateAndSave(tasks, updated, longGoals);
   };
 
   // Handlers for Long Goals
@@ -158,28 +187,20 @@ export default function App() {
       targetDate: newLongGoalDate || '2027-12-31',
       completed: false
     };
-    setLongGoals([...longGoals, newGoal]);
+    const updated = [...longGoals, newGoal];
+    updateAndSave(tasks, shortGoals, updated);
     setNewLongGoalTitle('');
     setNewLongGoalDate('');
   };
 
   const toggleLongGoal = (id: string) => {
-    setLongGoals(longGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g));
+    const updated = longGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
+    updateAndSave(tasks, shortGoals, updated);
   };
 
   const deleteLongGoal = (id: string) => {
-    setLongGoals(longGoals.filter(g => g.id !== id));
-  };
-
-  // Share / Sync to Mobile Link Generator
-  const handleShareToMobile = () => {
-    const payload = { tasks, shortGoals, longGoals };
-    const encoded = btoa(encodeURIComponent(JSON.stringify(payload)));
-    const link = `${window.location.origin}${window.location.pathname}?data=${encoded}`;
-    navigator.clipboard.writeText(link);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 3000);
-    alert(`Mobile Sync Link Copied to Clipboard!\n\nOpen this link on your mobile phone to immediately sync all your laptop tasks and goals:\n\n${link}`);
+    const updated = longGoals.filter(g => g.id !== id);
+    updateAndSave(tasks, shortGoals, updated);
   };
 
   // Backup Data Download
@@ -201,28 +222,25 @@ export default function App() {
 
   // Import Backup JSON
   const handleImportBackup = () => {
-    const jsonStr = prompt("Paste your backup JSON code here to import data onto this device:");
+    const jsonStr = prompt("Paste your backup JSON code here to import data:");
     if (!jsonStr) return;
     try {
       const data = JSON.parse(jsonStr);
-      if (Array.isArray(data.tasks)) setTasks(data.tasks);
-      if (Array.isArray(data.shortGoals)) setShortGoals(data.shortGoals);
-      if (Array.isArray(data.longGoals)) setLongGoals(data.longGoals);
-      alert("Data imported successfully!");
+      const importedTasks = Array.isArray(data.tasks) ? data.tasks : tasks;
+      const importedShort = Array.isArray(data.shortGoals) ? data.shortGoals : shortGoals;
+      const importedLong = Array.isArray(data.longGoals) ? data.longGoals : longGoals;
+      updateAndSave(importedTasks, importedShort, importedLong);
+      alert("Data imported successfully and synced across all devices!");
     } catch (e) {
       alert("Invalid JSON format. Please check the imported text.");
     }
   };
 
-  // Clear Data
+  // Clear Data (Wipes Cloud + Local Storage)
   const handleClearAll = () => {
-    if (window.confirm("Are you sure you want to clear all tasks and goals from this device?")) {
-      setTasks([]);
-      setShortGoals([]);
-      setLongGoals([]);
-      localStorage.removeItem('simple_todo_tasks');
-      localStorage.removeItem('simple_short_goals');
-      localStorage.removeItem('simple_long_goals');
+    if (window.confirm("Are you sure you want to clear all tasks and goals? This will clear data across all your devices.")) {
+      updateAndSave([], [], []);
+      clearCloudData();
     }
   };
 
@@ -248,29 +266,19 @@ export default function App() {
       {/* Header */}
       <header className="border-b border-gray-200 pb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 tracking-tight">
-            Daily Productivity Dashboard
+          <h1 className="text-2xl font-bold text-gray-900 tracking-tight flex items-center space-x-2">
+            <span>Daily Productivity Dashboard</span>
+            {isSyncing && <RefreshCw className="w-4 h-4 text-gray-400 animate-spin" />}
           </h1>
           <p className="text-sm text-gray-500 mt-1">
             Simple & convenient task and goal tracking system.
           </p>
         </div>
 
-        {/* Date & Mobile Sync Button */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center space-x-2 bg-gray-50 px-3.5 py-2 rounded-lg border border-gray-200 text-sm font-semibold text-gray-700">
-            <Calendar className="w-4 h-4 text-gray-600" />
-            <span>Today: {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</span>
-          </div>
-
-          <button
-            onClick={handleShareToMobile}
-            className="flex items-center space-x-1.5 px-3.5 py-2 rounded-lg bg-black text-white text-xs font-semibold hover:bg-gray-800 transition"
-            title="Copy link to open and sync all data on your mobile phone"
-          >
-            {copiedLink ? <Check className="w-4 h-4 text-green-400" /> : <Share2 className="w-4 h-4" />}
-            <span>{copiedLink ? 'Link Copied!' : 'Sync to Mobile'}</span>
-          </button>
+        {/* Current Date Display */}
+        <div className="flex items-center space-x-2 bg-gray-50 px-4 py-2 rounded-lg border border-gray-200 text-sm font-semibold text-gray-700">
+          <Calendar className="w-4 h-4 text-gray-600" />
+          <span>Today: {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</span>
         </div>
       </header>
 
@@ -563,7 +571,7 @@ export default function App() {
       {/* Footer & Data Controls */}
       <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-4 border-t border-gray-200 text-xs text-gray-500">
         <div>
-          <span>Daily Productivity Dashboard</span>
+          <span>Daily Productivity Dashboard • Live Automatic Cloud Sync</span>
         </div>
 
         <div className="flex items-center space-x-3">

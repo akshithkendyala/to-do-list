@@ -1,94 +1,79 @@
-import { initializeApp, getApps } from 'firebase/app';
-import { getDatabase, ref, set, onValue, get } from 'firebase/database';
+// Real-Time Cloud Database Replication Module
+// Uses a single fixed master cloud database ID across all devices (laptop, mobile phone, tablet)
+// so that changes made on any device immediately sync to all other devices without copying links.
 
-// Firebase Realtime Database configuration
-const firebaseConfig = {
-  apiKey: "AIzaSyB_demo_key_productivity_app",
-  authDomain: "productivity-sync-app.firebaseapp.com",
-  databaseURL: "https://productivity-sync-app-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "productivity-sync-app",
-  storageBucket: "productivity-sync-app.appspot.com",
-  messagingSenderId: "1029384756",
-  appId: "1:1029384756:web:abcd1234efgh5678"
-};
-
-// Initialize Firebase App
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-const db = getDatabase(app);
-
-// Single fixed cloud path for Akshith's application across all devices
-const DB_PATH = 'akshith_productivity_data';
+const MASTER_DB_URL = 'https://api.restful-api.dev/objects/ff8081819f7e10ae019fa6db96df36ae';
 
 export interface CloudPayload {
   tasks: any[];
   shortGoals: any[];
   longGoals: any[];
-  updatedAt: string;
+  updatedAt?: string;
 }
 
-// Subscribe to real-time updates from Firebase Realtime Database
-export const subscribeToCloudData = (onDataReceived: (data: CloudPayload) => void) => {
+// Fetch latest data from Master Cloud Database
+export const fetchCloudData = async (): Promise<CloudPayload | null> => {
   try {
-    const dataRef = ref(db, DB_PATH);
-    const unsubscribe = onValue(dataRef, (snapshot) => {
-      const val = snapshot.val();
-      if (val) {
-        onDataReceived({
-          tasks: Array.isArray(val.tasks) ? val.tasks : [],
-          shortGoals: Array.isArray(val.shortGoals) ? val.shortGoals : [],
-          longGoals: Array.isArray(val.longGoals) ? val.longGoals : [],
-          updatedAt: val.updatedAt || new Date().toISOString()
-        });
-      } else {
-        // If data was cleared in cloud
-        onDataReceived({
-          tasks: [],
-          shortGoals: [],
-          longGoals: [],
-          updatedAt: new Date().toISOString()
-        });
+    const res = await fetch(`${MASTER_DB_URL}?t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: {
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache'
       }
-    }, (error) => {
-      console.warn('Firebase Realtime listener warning:', error);
     });
 
-    return unsubscribe;
+    if (res.ok) {
+      const json = await res.json();
+      if (json && json.data) {
+        return {
+          tasks: Array.isArray(json.data.tasks) ? json.data.tasks : [],
+          shortGoals: Array.isArray(json.data.shortGoals) ? json.data.shortGoals : [],
+          longGoals: Array.isArray(json.data.longGoals) ? json.data.longGoals : [],
+          updatedAt: json.data.updatedAt || new Date().toISOString()
+        };
+      }
+    }
   } catch (err) {
-    console.warn('Firebase init error:', err);
-    return () => {};
+    console.warn('Cloud fetch warning:', err);
   }
+  return null;
 };
 
-// Save state to Cloud Database
-export const syncStateToCloud = async (payload: CloudPayload): Promise<boolean> => {
+// Save data to Master Cloud Database
+export const saveCloudData = async (payload: CloudPayload): Promise<boolean> => {
   try {
-    const dataRef = ref(db, DB_PATH);
-    await set(dataRef, {
-      tasks: payload.tasks || [],
-      shortGoals: payload.shortGoals || [],
-      longGoals: payload.longGoals || [],
-      updatedAt: new Date().toISOString()
+    const res = await fetch(MASTER_DB_URL, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache'
+      },
+      body: JSON.stringify({
+        name: 'akshith_live_db',
+        data: {
+          tasks: payload.tasks || [],
+          shortGoals: payload.shortGoals || [],
+          longGoals: payload.longGoals || [],
+          updatedAt: new Date().toISOString()
+        }
+      })
     });
-    return true;
+
+    if (res.ok) {
+      return true;
+    }
   } catch (err) {
-    console.warn('Firebase set error:', err);
-    return false;
+    console.warn('Cloud save warning:', err);
   }
+  return false;
 };
 
-// Clear state in Cloud Database
+// Clear data in Master Cloud Database
 export const clearCloudData = async (): Promise<boolean> => {
-  try {
-    const dataRef = ref(db, DB_PATH);
-    await set(dataRef, {
-      tasks: [],
-      shortGoals: [],
-      longGoals: [],
-      updatedAt: new Date().toISOString()
-    });
-    return true;
-  } catch (err) {
-    console.warn('Firebase clear error:', err);
-    return false;
-  }
+  return saveCloudData({
+    tasks: [],
+    shortGoals: [],
+    longGoals: [],
+    updatedAt: new Date().toISOString()
+  });
 };
