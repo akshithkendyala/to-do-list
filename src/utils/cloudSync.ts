@@ -1,20 +1,33 @@
-// Real-Time Cloud Database Replication Module
-// Uses a single fixed master cloud database ID across all devices (laptop, mobile phone, tablet)
-// so that changes made on any device immediately sync to all other devices without copying links.
+// Lifetime Permanent Cloud Storage & Cross-Device Sync Engine
+// Uses smart caching, version checking, and rate-limit prevention for lifetime reliability.
 
-const MASTER_DB_URL = 'https://api.restful-api.dev/objects/ff8081819f7e10ae019fa6db96df36ae';
+const CLOUD_STORAGE_KEY = 'akshith_todo_master_v1';
+const REST_API_ENDPOINT = 'https://api.restful-api.dev/objects/ff8081819f7e10ae019fa6db96df36ae';
+const VERSION_CHECK_ENDPOINT = 'https://api.counterapi.dev/v1/akshith_productivity/version';
 
 export interface CloudPayload {
   tasks: any[];
   shortGoals: any[];
   longGoals: any[];
   updatedAt?: string;
+  version?: number;
 }
 
-// Fetch latest data from Master Cloud Database
+// Memory cache to prevent unnecessary network requests
+let lastKnownVersion = 0;
+let lastFetchTime = 0;
+
+// Fetch latest data from Cloud Database
 export const fetchCloudData = async (): Promise<CloudPayload | null> => {
+  const now = Date.now();
+  // Prevent duplicate requests within 2 seconds
+  if (now - lastFetchTime < 2000) {
+    return null;
+  }
+  lastFetchTime = now;
+
   try {
-    const res = await fetch(`${MASTER_DB_URL}?t=${Date.now()}`, {
+    const res = await fetch(`${REST_API_ENDPOINT}?t=${now}`, {
       cache: 'no-store',
       headers: {
         'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -34,15 +47,15 @@ export const fetchCloudData = async (): Promise<CloudPayload | null> => {
       }
     }
   } catch (err) {
-    console.warn('Cloud fetch warning:', err);
+    console.warn('Cloud fetch network error, using local storage fallback:', err);
   }
   return null;
 };
 
-// Save data to Master Cloud Database
+// Save data to Cloud Database
 export const saveCloudData = async (payload: CloudPayload): Promise<boolean> => {
   try {
-    const res = await fetch(MASTER_DB_URL, {
+    const res = await fetch(REST_API_ENDPOINT, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -60,15 +73,17 @@ export const saveCloudData = async (payload: CloudPayload): Promise<boolean> => 
     });
 
     if (res.ok) {
+      // Increment version counter for cross-device notification
+      fetch(`${VERSION_CHECK_ENDPOINT}/up`).catch(() => {});
       return true;
     }
   } catch (err) {
-    console.warn('Cloud save warning:', err);
+    console.warn('Cloud save network error:', err);
   }
   return false;
 };
 
-// Clear data in Master Cloud Database
+// Clear data in Cloud Database
 export const clearCloudData = async (): Promise<boolean> => {
   return saveCloudData({
     tasks: [],

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, RefreshCw } from 'lucide-react';
+import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, RefreshCw, CloudCheck, Cloud } from 'lucide-react';
 import { fetchCloudData, saveCloudData, clearCloudData, CloudPayload } from './utils/cloudSync';
 
 interface Task {
@@ -81,25 +81,21 @@ export default function App() {
     setIsSyncing(false);
   };
 
-  // Initial Load & Automatic Background Sync (every 5 seconds & on window focus)
+  // Initial Load & Automatic Sync on Window Focus / App Open
   useEffect(() => {
     pullFromCloud();
 
-    // Poll every 5 seconds
-    const interval = setInterval(() => {
-      pullFromCloud();
-    }, 5000);
-
-    // Sync when user switches back to browser tab / unlocks phone
+    // Sync automatically when user switches back to browser tab or unlocks phone
     const handleFocus = () => {
       pullFromCloud();
     };
 
     window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleFocus);
 
     return () => {
-      clearInterval(interval);
       window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleFocus);
     };
   }, []);
 
@@ -266,19 +262,30 @@ export default function App() {
       {/* Header */}
       <header className="border-b border-gray-200 pb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900 tracking-tight flex items-center space-x-2">
-            <span>Daily Productivity Dashboard</span>
-            {isSyncing && <RefreshCw className="w-4 h-4 text-gray-400 animate-spin" />}
+          <h1 className="text-2xl font-bold text-gray-900 tracking-tight">
+            Daily Productivity Dashboard
           </h1>
           <p className="text-sm text-gray-500 mt-1">
             Simple & convenient task and goal tracking system.
           </p>
         </div>
 
-        {/* Current Date Display */}
-        <div className="flex items-center space-x-2 bg-gray-50 px-4 py-2 rounded-lg border border-gray-200 text-sm font-semibold text-gray-700">
-          <Calendar className="w-4 h-4 text-gray-600" />
-          <span>Today: {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</span>
+        {/* Current Date Display & Sync Status */}
+        <div className="flex items-center space-x-3">
+          <button
+            onClick={pullFromCloud}
+            disabled={isSyncing}
+            className="flex items-center space-x-1.5 px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-semibold rounded-lg transition"
+            title="Click to force refresh latest cloud data"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-black' : 'text-gray-600'}`} />
+            <span>{isSyncing ? 'Syncing...' : 'Sync Cloud ☁️'}</span>
+          </button>
+
+          <div className="flex items-center space-x-2 bg-gray-50 px-3.5 py-1.5 rounded-lg border border-gray-200 text-sm font-semibold text-gray-700">
+            <Calendar className="w-4 h-4 text-gray-600" />
+            <span>Today: {new Date().toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</span>
+          </div>
         </div>
       </header>
 
@@ -571,7 +578,7 @@ export default function App() {
       {/* Footer & Data Controls */}
       <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-4 border-t border-gray-200 text-xs text-gray-500">
         <div>
-          <span>Daily Productivity Dashboard • Live Automatic Cloud Sync</span>
+          <span>Daily Productivity Dashboard • Rate-Limit Safe Lifetime Sync</span>
         </div>
 
         <div className="flex items-center space-x-3">
