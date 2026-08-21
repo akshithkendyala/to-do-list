@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, RefreshCw, CloudCheck, Cloud } from 'lucide-react';
-import { fetchCloudData, saveCloudData, clearCloudData, CloudPayload } from './utils/cloudSync';
+import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, RefreshCw, Layers } from 'lucide-react';
+import { fetchAndMergeCloudData, saveCloudData, clearCloudData } from './utils/cloudSync';
+import { getStorageData, setStorageData, hydrateStorageFromIDB, STORAGE_KEYS } from './utils/storage';
 
 interface Task {
   id: string;
@@ -8,6 +9,7 @@ interface Task {
   date: string; // YYYY-MM-DD
   priority: 'Low' | 'Medium' | 'High';
   completed: boolean;
+  createdAt?: string;
 }
 
 interface Goal {
@@ -15,6 +17,7 @@ interface Goal {
   title: string;
   targetDate: string;
   completed: boolean;
+  createdAt?: string;
 }
 
 export default function App() {
@@ -23,32 +26,20 @@ export default function App() {
   // Selected date for viewing/adding To-Do list
   const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
 
-  // Data States
+  // Filter mode: 'date' (selected date) vs 'all' (lifetime history)
+  const [viewMode, setViewMode] = useState<'date' | 'all'>('date');
+
+  // Data States hydrated from persistent dual-layer storage
   const [tasks, setTasks] = useState<Task[]>(() => {
-    try {
-      const saved = localStorage.getItem('simple_todo_tasks');
-      return saved ? JSON.parse(saved) : [];
-    } catch (e) {
-      return [];
-    }
+    return getStorageData<Task[]>(STORAGE_KEYS.TASKS, []);
   });
 
   const [shortGoals, setShortGoals] = useState<Goal[]>(() => {
-    try {
-      const saved = localStorage.getItem('simple_short_goals');
-      return saved ? JSON.parse(saved) : [];
-    } catch (e) {
-      return [];
-    }
+    return getStorageData<Goal[]>(STORAGE_KEYS.SHORT_GOALS, []);
   });
 
   const [longGoals, setLongGoals] = useState<Goal[]>(() => {
-    try {
-      const saved = localStorage.getItem('simple_long_goals');
-      return saved ? JSON.parse(saved) : [];
-    } catch (e) {
-      return [];
-    }
+    return getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, []);
   });
 
   // Form inputs
@@ -64,30 +55,55 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const isSaving = useRef(false);
 
-  // Sync from Master Cloud Database
-  const pullFromCloud = async () => {
+  // Safe Non-Destructive Cloud & Local Sync
+  const pullFromCloud = async (currentT = tasks, currentS = shortGoals, currentL = longGoals) => {
     if (isSaving.current) return;
     setIsSyncing(true);
-    const cloud = await fetchCloudData();
-    if (cloud) {
-      setTasks(cloud.tasks || []);
-      setShortGoals(cloud.shortGoals || []);
-      setLongGoals(cloud.longGoals || []);
+    try {
+      const { merged, changed } = await fetchAndMergeCloudData({
+        tasks: currentT,
+        shortGoals: currentS,
+        longGoals: currentL
+      });
 
-      localStorage.setItem('simple_todo_tasks', JSON.stringify(cloud.tasks || []));
-      localStorage.setItem('simple_short_goals', JSON.stringify(cloud.shortGoals || []));
-      localStorage.setItem('simple_long_goals', JSON.stringify(cloud.longGoals || []));
+      if (changed) {
+        setTasks(merged.tasks);
+        setShortGoals(merged.shortGoals);
+        setLongGoals(merged.longGoals);
+
+        setStorageData(STORAGE_KEYS.TASKS, merged.tasks);
+        setStorageData(STORAGE_KEYS.SHORT_GOALS, merged.shortGoals);
+        setStorageData(STORAGE_KEYS.LONG_GOALS, merged.longGoals);
+      }
+    } catch (e) {
+      console.warn('Cloud sync skipped, local data intact:', e);
+    } finally {
+      setIsSyncing(false);
     }
-    setIsSyncing(false);
   };
 
-  // Initial Load & Automatic Sync on Window Focus / App Open
+  // Initial Load: Hydrate from IndexedDB first, then merge safely
   useEffect(() => {
-    pullFromCloud();
+    const initPersistence = async () => {
+      await hydrateStorageFromIDB();
+      const freshTasks = getStorageData<Task[]>(STORAGE_KEYS.TASKS, []);
+      const freshShort = getStorageData<Goal[]>(STORAGE_KEYS.SHORT_GOALS, []);
+      const freshLong = getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, []);
 
-    // Sync automatically when user switches back to browser tab or unlocks phone
+      if (freshTasks.length > 0) setTasks(freshTasks);
+      if (freshShort.length > 0) setShortGoals(freshShort);
+      if (freshLong.length > 0) setLongGoals(freshLong);
+
+      pullFromCloud(freshTasks, freshShort, freshLong);
+    };
+
+    initPersistence();
+
     const handleFocus = () => {
-      pullFromCloud();
+      const currentTasks = getStorageData<Task[]>(STORAGE_KEYS.TASKS, tasks);
+      const currentShort = getStorageData<Goal[]>(STORAGE_KEYS.SHORT_GOALS, shortGoals);
+      const currentLong = getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, longGoals);
+      pullFromCloud(currentTasks, currentShort, currentLong);
     };
 
     window.addEventListener('focus', handleFocus);
@@ -99,22 +115,22 @@ export default function App() {
     };
   }, []);
 
-  // Helper to update local state and push immediately to Cloud Database
+  // Dual-layer save (LocalStorage + IndexedDB + Cloud Sync)
   const updateAndSave = (newTasks: Task[], newShort: Goal[], newLong: Goal[]) => {
     isSaving.current = true;
     setTasks(newTasks);
     setShortGoals(newShort);
     setLongGoals(newLong);
 
-    localStorage.setItem('simple_todo_tasks', JSON.stringify(newTasks));
-    localStorage.setItem('simple_short_goals', JSON.stringify(newShort));
-    localStorage.setItem('simple_long_goals', JSON.stringify(newLong));
+    setStorageData(STORAGE_KEYS.TASKS, newTasks);
+    setStorageData(STORAGE_KEYS.SHORT_GOALS, newShort);
+    setStorageData(STORAGE_KEYS.LONG_GOALS, newLong);
 
     saveCloudData({
       tasks: newTasks,
       shortGoals: newShort,
       longGoals: newLong
-    }).then(() => {
+    }).finally(() => {
       setTimeout(() => {
         isSaving.current = false;
       }, 500);
@@ -126,11 +142,12 @@ export default function App() {
     e.preventDefault();
     if (!newTaskTitle.trim()) return;
     const newTask: Task = {
-      id: Date.now().toString(),
+      id: `task-${Date.now()}`,
       title: newTaskTitle.trim(),
       date: selectedDate,
       priority: newTaskPriority,
-      completed: false
+      completed: false,
+      createdAt: new Date().toISOString()
     };
     const updated = [newTask, ...tasks];
     updateAndSave(updated, shortGoals, longGoals);
@@ -152,10 +169,11 @@ export default function App() {
     e.preventDefault();
     if (!newShortGoalTitle.trim()) return;
     const newGoal: Goal = {
-      id: Date.now().toString(),
+      id: `short-${Date.now()}`,
       title: newShortGoalTitle.trim(),
       targetDate: newShortGoalDate || '2026-12-31',
-      completed: false
+      completed: false,
+      createdAt: new Date().toISOString()
     };
     const updated = [...shortGoals, newGoal];
     updateAndSave(tasks, updated, longGoals);
@@ -165,12 +183,12 @@ export default function App() {
 
   const toggleShortGoal = (id: string) => {
     const updated = shortGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
-    updateAndSave(tasks, updated, longGoals);
+    updateAndSave(tasks, shortGoals, updated);
   };
 
   const deleteShortGoal = (id: string) => {
     const updated = shortGoals.filter(g => g.id !== id);
-    updateAndSave(tasks, updated, longGoals);
+    updateAndSave(tasks, shortGoals, updated);
   };
 
   // Handlers for Long Goals
@@ -178,10 +196,11 @@ export default function App() {
     e.preventDefault();
     if (!newLongGoalTitle.trim()) return;
     const newGoal: Goal = {
-      id: Date.now().toString(),
+      id: `long-${Date.now()}`,
       title: newLongGoalTitle.trim(),
       targetDate: newLongGoalDate || '2027-12-31',
-      completed: false
+      completed: false,
+      createdAt: new Date().toISOString()
     };
     const updated = [...longGoals, newGoal];
     updateAndSave(tasks, shortGoals, updated);
@@ -226,39 +245,43 @@ export default function App() {
       const importedShort = Array.isArray(data.shortGoals) ? data.shortGoals : shortGoals;
       const importedLong = Array.isArray(data.longGoals) ? data.longGoals : longGoals;
       updateAndSave(importedTasks, importedShort, importedLong);
-      alert("Data imported successfully and synced across all devices!");
+      alert("Data imported successfully and saved to IndexedDB & LocalStorage!");
     } catch (e) {
       alert("Invalid JSON format. Please check the imported text.");
     }
   };
 
-  // Clear Data (Wipes Cloud + Local Storage)
+  // Clear Data (Wipes Cloud + Local Storage + IndexedDB)
   const handleClearAll = () => {
-    if (window.confirm("Are you sure you want to clear all tasks and goals? This will clear data across all your devices.")) {
+    if (window.confirm("Are you sure you want to clear all tasks and goals? This action will reset local storage and cloud databases.")) {
       updateAndSave([], [], []);
       clearCloudData();
     }
   };
 
-  // Filter tasks for selected date
-  const filteredTasks = tasks.filter(t => t.date === selectedDate);
+  // Filter tasks based on view mode (selectedDate vs all history)
+  const filteredTasks = viewMode === 'date'
+    ? tasks.filter(t => t.date === selectedDate)
+    : [...tasks].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
   // Quick date jump helpers
-  const setTodayDate = () => setSelectedDate(getTodayStr());
+  const setTodayDate = () => { setSelectedDate(getTodayStr()); setViewMode('date'); };
   const setTomorrowDate = () => {
     const d = new Date();
     d.setDate(d.getDate() + 1);
     setSelectedDate(d.toISOString().split('T')[0]);
+    setViewMode('date');
   };
   const setNextDayDate = () => {
     const d = new Date();
     d.setDate(d.getDate() + 2);
     setSelectedDate(d.toISOString().split('T')[0]);
+    setViewMode('date');
   };
 
   return (
     <div className="min-h-screen bg-white text-gray-900 px-4 py-8 max-w-4xl mx-auto space-y-10">
-      
+
       {/* Header */}
       <header className="border-b border-gray-200 pb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
@@ -266,17 +289,17 @@ export default function App() {
             Daily Productivity Dashboard
           </h1>
           <p className="text-sm text-gray-500 mt-1">
-            Simple & convenient task and goal tracking system.
+            Permanent dual-layer storage • Offline safe • IndexedDB protected
           </p>
         </div>
 
-        {/* Current Date Display & Sync Status */}
+        {/* Current Date Display & Sync Controls */}
         <div className="flex items-center space-x-3">
           <button
-            onClick={pullFromCloud}
+            onClick={() => pullFromCloud(tasks, shortGoals, longGoals)}
             disabled={isSyncing}
             className="flex items-center space-x-1.5 px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-semibold rounded-lg transition"
-            title="Click to force refresh latest cloud data"
+            title="Click to force sync with cloud storage"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-black' : 'text-gray-600'}`} />
             <span>{isSyncing ? 'Syncing...' : 'Sync Cloud ☁️'}</span>
@@ -291,53 +314,71 @@ export default function App() {
 
       {/* SECTION 1: TO-DO LIST */}
       <section className="card space-y-6">
-        
+
         {/* Section Header & Date Controls */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-100 pb-4">
           <div className="flex items-center space-x-2">
             <CheckSquare className="w-5 h-5 text-black" />
-            <h2 className="text-xl font-bold text-gray-900">Daily To-Do List</h2>
+            <h2 className="text-xl font-bold text-gray-900">To-Do List</h2>
+            <span className="bg-black text-white text-xs px-2 py-0.5 rounded-full font-bold">
+              {tasks.length} Saved
+            </span>
           </div>
 
-          {/* Date Picker & Quick Selection */}
+          {/* Date Picker, Quick Selection & All Tasks Toggle */}
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-gray-500 font-medium">Viewing Date:</span>
             <button
-              onClick={setTodayDate}
-              className={`px-3 py-1 text-xs font-semibold rounded-md border transition ${
-                selectedDate === getTodayStr()
-                  ? 'bg-black text-white border-black'
-                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              onClick={() => setViewMode(viewMode === 'date' ? 'all' : 'date')}
+              className={`px-3 py-1 text-xs font-semibold rounded-md border flex items-center space-x-1 transition ${
+                viewMode === 'all'
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-gray-100 text-gray-700 border-gray-300 hover:bg-gray-200'
               }`}
             >
-              Today
+              <Layers className="w-3.5 h-3.5" />
+              <span>{viewMode === 'all' ? 'Showing All History' : 'Show All Tasks'}</span>
             </button>
-            <button
-              onClick={setTomorrowDate}
-              className={`px-3 py-1 text-xs font-semibold rounded-md border transition ${
-                selectedDate === (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toISOString().split('T')[0]; })()
-                  ? 'bg-black text-white border-black'
-                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-              }`}
-            >
-              Tomorrow
-            </button>
-            <button
-              onClick={setNextDayDate}
-              className={`px-3 py-1 text-xs font-semibold rounded-md border transition ${
-                selectedDate === (() => { const d = new Date(); d.setDate(d.getDate() + 2); return d.toISOString().split('T')[0]; })()
-                  ? 'bg-black text-white border-black'
-                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-              }`}
-            >
-              Day After
-            </button>
-            <input
-              type="date"
-              value={selectedDate}
-              onChange={e => setSelectedDate(e.target.value)}
-              className="px-3 py-1 text-xs bg-white border border-gray-300 rounded-md font-semibold text-gray-800 focus:outline-none focus:ring-1 focus:ring-black"
-            />
+
+            {viewMode === 'date' && (
+              <>
+                <button
+                  onClick={setTodayDate}
+                  className={`px-3 py-1 text-xs font-semibold rounded-md border transition ${
+                    selectedDate === getTodayStr()
+                      ? 'bg-black text-white border-black'
+                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                  }`}
+                >
+                  Today
+                </button>
+                <button
+                  onClick={setTomorrowDate}
+                  className={`px-3 py-1 text-xs font-semibold rounded-md border transition ${
+                    selectedDate === (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toISOString().split('T')[0]; })()
+                      ? 'bg-black text-white border-black'
+                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                  }`}
+                >
+                  Tomorrow
+                </button>
+                <button
+                  onClick={setNextDayDate}
+                  className={`px-3 py-1 text-xs font-semibold rounded-md border transition ${
+                    selectedDate === (() => { const d = new Date(); d.setDate(d.getDate() + 2); return d.toISOString().split('T')[0]; })()
+                      ? 'bg-black text-white border-black'
+                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                  }`}
+                >
+                  Day After
+                </button>
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={e => { setSelectedDate(e.target.value); setViewMode('date'); }}
+                  className="px-3 py-1 text-xs bg-white border border-gray-300 rounded-md font-semibold text-gray-800 focus:outline-none focus:ring-1 focus:ring-black"
+                />
+              </>
+            )}
           </div>
         </div>
 
@@ -346,12 +387,12 @@ export default function App() {
           <input
             type="text"
             required
-            placeholder={`Add a task for ${selectedDate}...`}
+            placeholder={`Add task for ${selectedDate}...`}
             value={newTaskTitle}
             onChange={e => setNewTaskTitle(e.target.value)}
             className="flex-1 px-4 py-2 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-black"
           />
-          
+
           <select
             value={newTaskPriority}
             onChange={e => setNewTaskPriority(e.target.value as 'Low' | 'Medium' | 'High')}
@@ -394,6 +435,10 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center space-x-3">
+                  <span className="text-xs text-gray-500 font-mono bg-gray-100 px-2 py-0.5 rounded">
+                    {task.date || 'No Date'}
+                  </span>
+
                   <span className={`text-xs px-2 py-0.5 rounded font-semibold border ${
                     task.priority === 'High'
                       ? 'bg-red-50 text-red-700 border-red-200'
@@ -416,7 +461,9 @@ export default function App() {
             ))
           ) : (
             <p className="text-sm text-gray-400 text-center py-6 border border-dashed border-gray-200 rounded-lg">
-              No tasks added for {selectedDate}. Type above to add your task!
+              {viewMode === 'date'
+                ? `No tasks added for ${selectedDate}. Type above to add a task!`
+                : 'No tasks saved yet. Add a task to get started!'}
             </p>
           )}
         </div>
@@ -425,9 +472,14 @@ export default function App() {
 
       {/* SECTION 2: SHORT-TERM GOALS */}
       <section className="card space-y-6">
-        <div className="flex items-center space-x-2 border-b border-gray-100 pb-4">
-          <Target className="w-5 h-5 text-black" />
-          <h2 className="text-xl font-bold text-gray-900">Short-Term Goals</h2>
+        <div className="flex items-center justify-between border-b border-gray-100 pb-4">
+          <div className="flex items-center space-x-2">
+            <Target className="w-5 h-5 text-black" />
+            <h2 className="text-xl font-bold text-gray-900">Short-Term Goals</h2>
+          </div>
+          <span className="bg-gray-100 text-gray-700 text-xs px-2 py-0.5 rounded-full font-bold">
+            {shortGoals.length} Goals
+          </span>
         </div>
 
         {/* Add Short Goal Form */}
@@ -501,9 +553,14 @@ export default function App() {
 
       {/* SECTION 3: LONG-TERM GOALS */}
       <section className="card space-y-6">
-        <div className="flex items-center space-x-2 border-b border-gray-100 pb-4">
-          <Compass className="w-5 h-5 text-black" />
-          <h2 className="text-xl font-bold text-gray-900">Long-Term Goals</h2>
+        <div className="flex items-center justify-between border-b border-gray-100 pb-4">
+          <div className="flex items-center space-x-2">
+            <Compass className="w-5 h-5 text-black" />
+            <h2 className="text-xl font-bold text-gray-900">Long-Term Goals</h2>
+          </div>
+          <span className="bg-gray-100 text-gray-700 text-xs px-2 py-0.5 rounded-full font-bold">
+            {longGoals.length} Visions
+          </span>
         </div>
 
         {/* Add Long Goal Form */}
@@ -578,7 +635,7 @@ export default function App() {
       {/* Footer & Data Controls */}
       <footer className="flex flex-col sm:flex-row items-center justify-between gap-4 py-4 border-t border-gray-200 text-xs text-gray-500">
         <div>
-          <span>Daily Productivity Dashboard • Rate-Limit Safe Lifetime Sync</span>
+          <span>Daily Productivity Dashboard • IndexedDB & LocalStorage Permanent Storage</span>
         </div>
 
         <div className="flex items-center space-x-3">
@@ -587,7 +644,7 @@ export default function App() {
             className="flex items-center space-x-1 px-3 py-1 rounded border border-gray-300 hover:bg-gray-50 text-gray-700 transition"
           >
             <Download className="w-3 h-3" />
-            <span>Export JSON</span>
+            <span>Export Backup JSON</span>
           </button>
           <button
             onClick={handleImportBackup}
