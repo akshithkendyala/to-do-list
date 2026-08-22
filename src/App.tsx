@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Calendar, CheckSquare, Target, Compass, Trash2, Plus, Download, Upload, RefreshCw, Layers } from 'lucide-react';
 import { fetchAndMergeCloudData, saveCloudData, clearCloudData } from './utils/cloudSync';
 import { getStorageData, setStorageData, hydrateStorageFromIDB, STORAGE_KEYS } from './utils/storage';
+import { soundManager } from './utils/sound';
+import { triggerTaskConfetti } from './utils/confetti';
 
 interface Task {
   id: string;
@@ -42,6 +44,10 @@ export default function App() {
     return getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, []);
   });
 
+  const [deletedIds, setDeletedIds] = useState<string[]>(() => {
+    return getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
+  });
+
   // Form inputs
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskPriority, setNewTaskPriority] = useState<'Low' | 'Medium' | 'High'>('Medium');
@@ -55,25 +61,34 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const isSaving = useRef(false);
 
-  // Safe Non-Destructive Cloud & Local Sync
-  const pullFromCloud = async (currentT = tasks, currentS = shortGoals, currentL = longGoals) => {
+  // Safe Non-Destructive Cloud & Local Sync respecting tombstone tombstones
+  const pullFromCloud = async (
+    currentT = tasks,
+    currentS = shortGoals,
+    currentL = longGoals,
+    currentD = deletedIds
+  ) => {
     if (isSaving.current) return;
     setIsSyncing(true);
     try {
       const { merged, changed } = await fetchAndMergeCloudData({
         tasks: currentT,
         shortGoals: currentS,
-        longGoals: currentL
+        longGoals: currentL,
+        deletedIds: currentD
       });
 
       if (changed) {
         setTasks(merged.tasks);
         setShortGoals(merged.shortGoals);
         setLongGoals(merged.longGoals);
+        const updatedD = merged.deletedIds || currentD;
+        setDeletedIds(updatedD);
 
         setStorageData(STORAGE_KEYS.TASKS, merged.tasks);
         setStorageData(STORAGE_KEYS.SHORT_GOALS, merged.shortGoals);
         setStorageData(STORAGE_KEYS.LONG_GOALS, merged.longGoals);
+        setStorageData(STORAGE_KEYS.DELETED_IDS, updatedD);
       }
     } catch (e) {
       console.warn('Cloud sync skipped, local data intact:', e);
@@ -89,12 +104,14 @@ export default function App() {
       const freshTasks = getStorageData<Task[]>(STORAGE_KEYS.TASKS, []);
       const freshShort = getStorageData<Goal[]>(STORAGE_KEYS.SHORT_GOALS, []);
       const freshLong = getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, []);
+      const freshDeleted = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
 
-      if (freshTasks.length > 0) setTasks(freshTasks);
-      if (freshShort.length > 0) setShortGoals(freshShort);
-      if (freshLong.length > 0) setLongGoals(freshLong);
+      setTasks(freshTasks);
+      setShortGoals(freshShort);
+      setLongGoals(freshLong);
+      setDeletedIds(freshDeleted);
 
-      pullFromCloud(freshTasks, freshShort, freshLong);
+      pullFromCloud(freshTasks, freshShort, freshLong, freshDeleted);
     };
 
     initPersistence();
@@ -103,7 +120,8 @@ export default function App() {
       const currentTasks = getStorageData<Task[]>(STORAGE_KEYS.TASKS, tasks);
       const currentShort = getStorageData<Goal[]>(STORAGE_KEYS.SHORT_GOALS, shortGoals);
       const currentLong = getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, longGoals);
-      pullFromCloud(currentTasks, currentShort, currentLong);
+      const currentDeleted = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, deletedIds);
+      pullFromCloud(currentTasks, currentShort, currentLong, currentDeleted);
     };
 
     window.addEventListener('focus', handleFocus);
@@ -116,20 +134,28 @@ export default function App() {
   }, []);
 
   // Dual-layer save (LocalStorage + IndexedDB + Cloud Sync)
-  const updateAndSave = (newTasks: Task[], newShort: Goal[], newLong: Goal[]) => {
+  const updateAndSave = (
+    newTasks: Task[],
+    newShort: Goal[],
+    newLong: Goal[],
+    newDeleted: string[] = deletedIds
+  ) => {
     isSaving.current = true;
     setTasks(newTasks);
     setShortGoals(newShort);
     setLongGoals(newLong);
+    setDeletedIds(newDeleted);
 
     setStorageData(STORAGE_KEYS.TASKS, newTasks);
     setStorageData(STORAGE_KEYS.SHORT_GOALS, newShort);
     setStorageData(STORAGE_KEYS.LONG_GOALS, newLong);
+    setStorageData(STORAGE_KEYS.DELETED_IDS, newDeleted);
 
     saveCloudData({
       tasks: newTasks,
       shortGoals: newShort,
-      longGoals: newLong
+      longGoals: newLong,
+      deletedIds: newDeleted
     }).finally(() => {
       setTimeout(() => {
         isSaving.current = false;
@@ -155,13 +181,29 @@ export default function App() {
   };
 
   const toggleTask = (id: string) => {
-    const updated = tasks.map(t => t.id === id ? { ...t, completed: !t.completed } : t);
+    let isCompleting = false;
+    const updated = tasks.map(t => {
+      if (t.id === id) {
+        isCompleting = !t.completed;
+        return { ...t, completed: isCompleting };
+      }
+      return t;
+    });
+
+    if (isCompleting) {
+      triggerTaskConfetti();
+      soundManager.playTaskCompleteSound();
+    } else {
+      soundManager.playUncheckSound();
+    }
+
     updateAndSave(updated, shortGoals, longGoals);
   };
 
   const deleteTask = (id: string) => {
     const updated = tasks.filter(t => t.id !== id);
-    updateAndSave(updated, shortGoals, longGoals);
+    const updatedDeleted = Array.from(new Set([...deletedIds, id]));
+    updateAndSave(updated, shortGoals, longGoals, updatedDeleted);
   };
 
   // Handlers for Short Goals
@@ -182,13 +224,28 @@ export default function App() {
   };
 
   const toggleShortGoal = (id: string) => {
-    const updated = shortGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
-    updateAndSave(tasks, shortGoals, updated);
+    let isCompleting = false;
+    const updated = shortGoals.map(g => {
+      if (g.id === id) {
+        isCompleting = !g.completed;
+        return { ...g, completed: isCompleting };
+      }
+      return g;
+    });
+
+    if (isCompleting) {
+      soundManager.playTaskCompleteSound();
+    } else {
+      soundManager.playUncheckSound();
+    }
+
+    updateAndSave(tasks, updated, longGoals);
   };
 
   const deleteShortGoal = (id: string) => {
     const updated = shortGoals.filter(g => g.id !== id);
-    updateAndSave(tasks, shortGoals, updated);
+    const updatedDeleted = Array.from(new Set([...deletedIds, id]));
+    updateAndSave(tasks, updated, longGoals, updatedDeleted);
   };
 
   // Handlers for Long Goals
@@ -209,13 +266,28 @@ export default function App() {
   };
 
   const toggleLongGoal = (id: string) => {
-    const updated = longGoals.map(g => g.id === id ? { ...g, completed: !g.completed } : g);
+    let isCompleting = false;
+    const updated = longGoals.map(g => {
+      if (g.id === id) {
+        isCompleting = !g.completed;
+        return { ...g, completed: isCompleting };
+      }
+      return g;
+    });
+
+    if (isCompleting) {
+      soundManager.playTaskCompleteSound();
+    } else {
+      soundManager.playUncheckSound();
+    }
+
     updateAndSave(tasks, shortGoals, updated);
   };
 
   const deleteLongGoal = (id: string) => {
     const updated = longGoals.filter(g => g.id !== id);
-    updateAndSave(tasks, shortGoals, updated);
+    const updatedDeleted = Array.from(new Set([...deletedIds, id]));
+    updateAndSave(tasks, shortGoals, updated, updatedDeleted);
   };
 
   // Backup Data Download
@@ -224,6 +296,7 @@ export default function App() {
       tasks,
       shortGoals,
       longGoals,
+      deletedIds,
       exportedAt: new Date().toISOString()
     };
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(backup, null, 2));
@@ -244,7 +317,8 @@ export default function App() {
       const importedTasks = Array.isArray(data.tasks) ? data.tasks : tasks;
       const importedShort = Array.isArray(data.shortGoals) ? data.shortGoals : shortGoals;
       const importedLong = Array.isArray(data.longGoals) ? data.longGoals : longGoals;
-      updateAndSave(importedTasks, importedShort, importedLong);
+      const importedDeleted = Array.isArray(data.deletedIds) ? data.deletedIds : deletedIds;
+      updateAndSave(importedTasks, importedShort, importedLong, importedDeleted);
       alert("Data imported successfully and saved to IndexedDB & LocalStorage!");
     } catch (e) {
       alert("Invalid JSON format. Please check the imported text.");
@@ -254,7 +328,7 @@ export default function App() {
   // Clear Data (Wipes Cloud + Local Storage + IndexedDB)
   const handleClearAll = () => {
     if (window.confirm("Are you sure you want to clear all tasks and goals? This action will reset local storage and cloud databases.")) {
-      updateAndSave([], [], []);
+      updateAndSave([], [], [], []);
       clearCloudData();
     }
   };

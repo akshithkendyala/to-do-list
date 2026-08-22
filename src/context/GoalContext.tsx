@@ -53,6 +53,8 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const deleteShortGoal = (id: string) => {
     setShortGoals(prev => prev.filter(g => g.id !== id));
+    const deletedIds = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
+    setStorageData(STORAGE_KEYS.DELETED_IDS, Array.from(new Set([...deletedIds, id])));
   };
 
   const toggleShortGoalMilestone = (goalId: string, milestoneId: string) => {
@@ -99,6 +101,8 @@ export const GoalProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const deleteLongGoal = (id: string) => {
     setLongGoals(prev => prev.filter(g => g.id !== id));
+    const deletedIds = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
+    setStorageData(STORAGE_KEYS.DELETED_IDS, Array.from(new Set([...deletedIds, id])));
   };
 
   const toggleLongGoalMilestone = (goalId: string, milestoneId: string) => {

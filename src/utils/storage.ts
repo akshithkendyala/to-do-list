@@ -5,6 +5,7 @@ const STORAGE_KEYS = {
   TASKS: 'aurafocus_tasks_v1',
   SHORT_GOALS: 'aurafocus_short_goals_v1',
   LONG_GOALS: 'aurafocus_long_goals_v1',
+  DELETED_IDS: 'aurafocus_deleted_ids_v1',
   STREAK: 'aurafocus_streak_v1',
   REFLECTIONS: 'aurafocus_reflections_v1',
   NOTES: 'aurafocus_quick_notes_v1',
@@ -80,32 +81,17 @@ export const getStorageData = <T>(key: string, defaultValue: T): T => {
   try {
     let item = localStorage.getItem(key);
 
-    // Check legacy key fallback if main key is missing
-    if (!item && LEGACY_KEYS_MAP[key]) {
+    // Check legacy key fallback if main key is missing entirely
+    if (item === null && LEGACY_KEYS_MAP[key]) {
       const legacyItem = localStorage.getItem(LEGACY_KEYS_MAP[key]);
       if (legacyItem) {
         item = legacyItem;
-        // Migrate to new key immediately
         localStorage.setItem(key, legacyItem);
       }
     }
 
     if (!item) return defaultValue;
-    const parsed = JSON.parse(item);
-
-    // If parsed is array and empty, but defaultValue has structure or we want to double check legacy
-    if (Array.isArray(parsed) && parsed.length === 0 && LEGACY_KEYS_MAP[key]) {
-      const legacyItem = localStorage.getItem(LEGACY_KEYS_MAP[key]);
-      if (legacyItem) {
-        const legacyParsed = JSON.parse(legacyItem);
-        if (Array.isArray(legacyParsed) && legacyParsed.length > 0) {
-          localStorage.setItem(key, legacyItem);
-          return legacyParsed as unknown as T;
-        }
-      }
-    }
-
-    return parsed as T;
+    return JSON.parse(item) as T;
   } catch (error) {
     console.error(`Error reading ${key} from localStorage:`, error);
     return defaultValue;
@@ -130,26 +116,22 @@ export const setStorageData = <T>(key: string, value: T): void => {
   setIDBData(key, value).catch(() => {});
 };
 
-// Async initialization helper to hydrate from IndexedDB if localStorage was cleared
+// Async initialization helper to hydrate from IndexedDB if localStorage key is absent
 export const hydrateStorageFromIDB = async () => {
   for (const key of Object.values(STORAGE_KEYS)) {
     try {
       const localData = localStorage.getItem(key);
       const idbData = await getIDBData(key);
 
-      if (idbData && Array.isArray(idbData) && idbData.length > 0) {
-        if (!localData || localData === '[]') {
-          console.log(`[Storage Hydration] Hydrating ${key} from IndexedDB (${idbData.length} items)`);
-          localStorage.setItem(key, JSON.stringify(idbData));
-          if (LEGACY_KEYS_MAP[key]) {
-            localStorage.setItem(LEGACY_KEYS_MAP[key], JSON.stringify(idbData));
-          }
+      if (idbData !== null && localData === null) {
+        console.log(`[Storage Hydration] Hydrating ${key} from IndexedDB`);
+        localStorage.setItem(key, JSON.stringify(idbData));
+        if (LEGACY_KEYS_MAP[key]) {
+          localStorage.setItem(LEGACY_KEYS_MAP[key], JSON.stringify(idbData));
         }
-      } else if (localData && localData !== '[]') {
+      } else if (localData !== null) {
         const parsed = JSON.parse(localData);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          await setIDBData(key, parsed);
-        }
+        await setIDBData(key, parsed);
       }
     } catch (e) {
       console.warn(`[Storage Hydration Error for ${key}]`, e);

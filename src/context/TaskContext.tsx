@@ -62,12 +62,16 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (taskToDelete) {
       setDeletedTask(taskToDelete);
       setTasks(prev => prev.filter(t => t.id !== id));
+      const deletedIds = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
+      setStorageData(STORAGE_KEYS.DELETED_IDS, Array.from(new Set([...deletedIds, id])));
     }
   };
 
   const undoLastDelete = () => {
     if (deletedTask) {
       setTasks(prev => [deletedTask, ...prev]);
+      const deletedIds = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
+      setStorageData(STORAGE_KEYS.DELETED_IDS, deletedIds.filter(id => id !== deletedTask.id));
       setDeletedTask(null);
     }
   };

@@ -1,5 +1,5 @@
 // Non-Destructive Cloud Storage & Multi-Device Synchronization Engine
-// Ensures 100% data preservation by merging local & remote data by ID and timestamp.
+// Ensures 100% data preservation while permanently honoring task and goal deletions via tombstone tracking.
 
 const REST_API_ENDPOINT = 'https://api.restful-api.dev/objects/ff8081819f7e10ae019fa6db96df36ae';
 const VERSION_CHECK_ENDPOINT = 'https://api.counterapi.dev/v1/akshith_productivity/version';
@@ -8,35 +8,30 @@ export interface CloudPayload {
   tasks: any[];
   shortGoals: any[];
   longGoals: any[];
+  deletedIds?: string[];
   updatedAt?: string;
 }
 
 let lastFetchTime = 0;
 
-// Helper: Smart non-destructive union merge for array of items by ID
+// Helper: Smart non-destructive union merge for array of items by ID, respecting tombstones (deletedIds)
 export const smartMergeCollections = <T extends { id: string; updatedAt?: string; completed?: boolean }>(
   localItems: T[],
-  remoteItems: T[]
+  remoteItems: T[],
+  deletedIdsSet: Set<string> = new Set()
 ): T[] => {
-  if (!Array.isArray(remoteItems) || remoteItems.length === 0) {
-    return localItems || [];
-  }
-  if (!Array.isArray(localItems) || localItems.length === 0) {
-    return remoteItems || [];
-  }
-
   const map = new Map<string, T>();
 
-  // Add all local items first
-  for (const item of localItems) {
-    if (item && item.id) {
+  // Add local items (excluding deleted ones)
+  for (const item of localItems || []) {
+    if (item && item.id && !deletedIdsSet.has(item.id)) {
       map.set(item.id, { ...item });
     }
   }
 
-  // Merge remote items without overwriting local items unless remote is newer or local is missing
-  for (const remoteItem of remoteItems) {
-    if (!remoteItem || !remoteItem.id) continue;
+  // Merge remote items (excluding deleted ones)
+  for (const remoteItem of remoteItems || []) {
+    if (!remoteItem || !remoteItem.id || deletedIdsSet.has(remoteItem.id)) continue;
 
     const localItem = map.get(remoteItem.id);
     if (!localItem) {
@@ -47,7 +42,6 @@ export const smartMergeCollections = <T extends { id: string; updatedAt?: string
       map.set(remoteItem.id, {
         ...remoteItem,
         ...localItem,
-        // Prefer explicit completion state if completed is true in either
         completed: localItem.completed || remoteItem.completed || false
       });
     }
@@ -80,6 +74,7 @@ export const fetchCloudData = async (): Promise<CloudPayload | null> => {
           tasks: Array.isArray(json.data.tasks) ? json.data.tasks : [],
           shortGoals: Array.isArray(json.data.shortGoals) ? json.data.shortGoals : [],
           longGoals: Array.isArray(json.data.longGoals) ? json.data.longGoals : [],
+          deletedIds: Array.isArray(json.data.deletedIds) ? json.data.deletedIds : [],
           updatedAt: json.data.updatedAt || new Date().toISOString()
         };
       }
@@ -90,26 +85,35 @@ export const fetchCloudData = async (): Promise<CloudPayload | null> => {
   return null;
 };
 
-// Safely fetch and merge cloud data into local data (GUARANTEES local data is NEVER deleted)
+// Safely fetch and merge cloud data into local data (respecting deletion tombstones)
 export const fetchAndMergeCloudData = async (currentLocal: CloudPayload): Promise<{ merged: CloudPayload; changed: boolean }> => {
   const remote = await fetchCloudData();
   if (!remote) {
     return { merged: currentLocal, changed: false };
   }
 
-  const mergedTasks = smartMergeCollections(currentLocal.tasks || [], remote.tasks || []);
-  const mergedShort = smartMergeCollections(currentLocal.shortGoals || [], remote.shortGoals || []);
-  const mergedLong = smartMergeCollections(currentLocal.longGoals || [], remote.longGoals || []);
+  // Combine deleted IDs from both local & remote
+  const combinedDeletedIds = Array.from(new Set([
+    ...(currentLocal.deletedIds || []),
+    ...(remote.deletedIds || [])
+  ]));
+  const deletedIdsSet = new Set(combinedDeletedIds);
+
+  const mergedTasks = smartMergeCollections(currentLocal.tasks || [], remote.tasks || [], deletedIdsSet);
+  const mergedShort = smartMergeCollections(currentLocal.shortGoals || [], remote.shortGoals || [], deletedIdsSet);
+  const mergedLong = smartMergeCollections(currentLocal.longGoals || [], remote.longGoals || [], deletedIdsSet);
 
   const changed =
-    mergedTasks.length !== currentLocal.tasks.length ||
-    mergedShort.length !== currentLocal.shortGoals.length ||
-    mergedLong.length !== currentLocal.longGoals.length;
+    mergedTasks.length !== (currentLocal.tasks || []).length ||
+    mergedShort.length !== (currentLocal.shortGoals || []).length ||
+    mergedLong.length !== (currentLocal.longGoals || []).length ||
+    combinedDeletedIds.length !== (currentLocal.deletedIds || []).length;
 
   const merged: CloudPayload = {
     tasks: mergedTasks,
     shortGoals: mergedShort,
     longGoals: mergedLong,
+    deletedIds: combinedDeletedIds,
     updatedAt: new Date().toISOString()
   };
 
@@ -119,6 +123,11 @@ export const fetchAndMergeCloudData = async (currentLocal: CloudPayload): Promis
 // Save data to Cloud Database
 export const saveCloudData = async (payload: CloudPayload): Promise<boolean> => {
   try {
+    const deletedIdsSet = new Set(payload.deletedIds || []);
+    const cleanTasks = (payload.tasks || []).filter(t => t && t.id && !deletedIdsSet.has(t.id));
+    const cleanShort = (payload.shortGoals || []).filter(g => g && g.id && !deletedIdsSet.has(g.id));
+    const cleanLong = (payload.longGoals || []).filter(g => g && g.id && !deletedIdsSet.has(g.id));
+
     const res = await fetch(REST_API_ENDPOINT, {
       method: 'PUT',
       headers: {
@@ -128,9 +137,10 @@ export const saveCloudData = async (payload: CloudPayload): Promise<boolean> => 
       body: JSON.stringify({
         name: 'akshith_live_db',
         data: {
-          tasks: payload.tasks || [],
-          shortGoals: payload.shortGoals || [],
-          longGoals: payload.longGoals || [],
+          tasks: cleanTasks,
+          shortGoals: cleanShort,
+          longGoals: cleanLong,
+          deletedIds: Array.from(deletedIdsSet),
           updatedAt: new Date().toISOString()
         }
       })
@@ -152,6 +162,7 @@ export const clearCloudData = async (): Promise<boolean> => {
     tasks: [],
     shortGoals: [],
     longGoals: [],
+    deletedIds: [],
     updatedAt: new Date().toISOString()
   });
 };
