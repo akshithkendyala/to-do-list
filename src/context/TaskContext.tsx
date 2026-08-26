@@ -4,6 +4,7 @@ import { getStorageData, setStorageData, STORAGE_KEYS } from '../utils/storage';
 import { INITIAL_TASKS } from '../utils/sampleData';
 import { triggerTaskConfetti } from '../utils/confetti';
 import { soundManager } from '../utils/sound';
+import { processDailyTaskRollover } from '../utils/taskCleanup';
 
 interface TaskContextType {
   tasks: Task[];
@@ -26,7 +27,9 @@ const TaskContext = createContext<TaskContextType | undefined>(undefined);
 
 export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [tasks, setTasks] = useState<Task[]>(() => {
-    return getStorageData(STORAGE_KEYS.TASKS, []);
+    const raw = getStorageData<Task[]>(STORAGE_KEYS.TASKS, []);
+    const { updatedTasks } = processDailyTaskRollover(raw);
+    return updatedTasks;
   });
 
   const [deletedTask, setDeletedTask] = useState<Task | null>(null);
@@ -42,6 +45,33 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     setStorageData(STORAGE_KEYS.TASKS, tasks);
   }, [tasks]);
+
+  useEffect(() => {
+    const handleRollover = () => {
+      setTasks(prev => {
+        const { updatedTasks, hasChanges, autoDeletedIds } = processDailyTaskRollover(prev);
+        if (hasChanges) {
+          if (autoDeletedIds.length > 0) {
+            const deletedIds = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
+            setStorageData(STORAGE_KEYS.DELETED_IDS, Array.from(new Set([...deletedIds, ...autoDeletedIds])));
+          }
+          return updatedTasks;
+        }
+        return prev;
+      });
+    };
+
+    handleRollover();
+    window.addEventListener('focus', handleRollover);
+    document.addEventListener('visibilitychange', handleRollover);
+    const interval = setInterval(handleRollover, 30000);
+
+    return () => {
+      window.removeEventListener('focus', handleRollover);
+      document.removeEventListener('visibilitychange', handleRollover);
+      clearInterval(interval);
+    };
+  }, []);
 
   const addTask = (newTaskData: Omit<Task, 'id' | 'order' | 'completed'>) => {
     const newTask: Task = {

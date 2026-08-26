@@ -4,6 +4,7 @@ import { fetchAndMergeCloudData, saveCloudData, clearCloudData } from './utils/c
 import { getStorageData, setStorageData, hydrateStorageFromIDB, STORAGE_KEYS } from './utils/storage';
 import { soundManager } from './utils/sound';
 import { triggerTaskConfetti } from './utils/confetti';
+import { processDailyTaskRollover, getLocalDateStr } from './utils/taskCleanup';
 
 interface Task {
   id: string;
@@ -12,6 +13,7 @@ interface Task {
   priority: 'Low' | 'Medium' | 'High';
   completed: boolean;
   createdAt?: string;
+  completedAt?: string;
 }
 
 interface Goal {
@@ -23,7 +25,7 @@ interface Goal {
 }
 
 export default function App() {
-  const getTodayStr = () => new Date().toISOString().split('T')[0];
+  const getTodayStr = () => getLocalDateStr(new Date());
 
   // Selected date for viewing/adding To-Do list
   const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
@@ -31,9 +33,11 @@ export default function App() {
   // Filter mode: 'date' (selected date) vs 'all' (lifetime history)
   const [viewMode, setViewMode] = useState<'date' | 'all'>('date');
 
-  // Data States hydrated from persistent dual-layer storage
+  // Data States hydrated from persistent dual-layer storage with initial daily rollover processing
   const [tasks, setTasks] = useState<Task[]>(() => {
-    return getStorageData<Task[]>(STORAGE_KEYS.TASKS, []);
+    const raw = getStorageData<Task[]>(STORAGE_KEYS.TASKS, []);
+    const { updatedTasks } = processDailyTaskRollover(raw);
+    return updatedTasks;
   });
 
   const [shortGoals, setShortGoals] = useState<Goal[]>(() => {
@@ -79,13 +83,16 @@ export default function App() {
       });
 
       if (changed) {
-        setTasks(merged.tasks);
+        // Run daily task rollover on merged cloud data to clean past completed tasks
+        const { updatedTasks, autoDeletedIds } = processDailyTaskRollover(merged.tasks);
+        const updatedD = Array.from(new Set([...(merged.deletedIds || currentD), ...autoDeletedIds]));
+
+        setTasks(updatedTasks);
         setShortGoals(merged.shortGoals);
         setLongGoals(merged.longGoals);
-        const updatedD = merged.deletedIds || currentD;
         setDeletedIds(updatedD);
 
-        setStorageData(STORAGE_KEYS.TASKS, merged.tasks);
+        setStorageData(STORAGE_KEYS.TASKS, updatedTasks);
         setStorageData(STORAGE_KEYS.SHORT_GOALS, merged.shortGoals);
         setStorageData(STORAGE_KEYS.LONG_GOALS, merged.longGoals);
         setStorageData(STORAGE_KEYS.DELETED_IDS, updatedD);
@@ -97,7 +104,7 @@ export default function App() {
     }
   };
 
-  // Initial Load: Hydrate from IndexedDB first, then merge safely
+  // Initial Load: Hydrate from IndexedDB first, process rollover, then merge safely
   useEffect(() => {
     const initPersistence = async () => {
       await hydrateStorageFromIDB();
@@ -106,30 +113,52 @@ export default function App() {
       const freshLong = getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, []);
       const freshDeleted = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, []);
 
-      setTasks(freshTasks);
+      // Process daily rollover (auto-delete past completed, carry over undone)
+      const { updatedTasks, hasChanges, autoDeletedIds } = processDailyTaskRollover(freshTasks);
+      const finalDeleted = autoDeletedIds.length > 0
+        ? Array.from(new Set([...freshDeleted, ...autoDeletedIds]))
+        : freshDeleted;
+
+      setTasks(updatedTasks);
       setShortGoals(freshShort);
       setLongGoals(freshLong);
-      setDeletedIds(freshDeleted);
+      setDeletedIds(finalDeleted);
 
-      pullFromCloud(freshTasks, freshShort, freshLong, freshDeleted);
+      if (hasChanges) {
+        setStorageData(STORAGE_KEYS.TASKS, updatedTasks);
+        setStorageData(STORAGE_KEYS.DELETED_IDS, finalDeleted);
+      }
+
+      pullFromCloud(updatedTasks, freshShort, freshLong, finalDeleted);
     };
 
     initPersistence();
 
-    const handleFocus = () => {
+    const handleFocusOrRollover = () => {
       const currentTasks = getStorageData<Task[]>(STORAGE_KEYS.TASKS, tasks);
       const currentShort = getStorageData<Goal[]>(STORAGE_KEYS.SHORT_GOALS, shortGoals);
       const currentLong = getStorageData<Goal[]>(STORAGE_KEYS.LONG_GOALS, longGoals);
       const currentDeleted = getStorageData<string[]>(STORAGE_KEYS.DELETED_IDS, deletedIds);
-      pullFromCloud(currentTasks, currentShort, currentLong, currentDeleted);
+
+      const { updatedTasks, hasChanges, autoDeletedIds } = processDailyTaskRollover(currentTasks);
+      if (hasChanges) {
+        const updatedDeleted = Array.from(new Set([...currentDeleted, ...autoDeletedIds]));
+        updateAndSave(updatedTasks, currentShort, currentLong, updatedDeleted);
+      } else {
+        pullFromCloud(currentTasks, currentShort, currentLong, currentDeleted);
+      }
     };
 
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleFocus);
+    window.addEventListener('focus', handleFocusOrRollover);
+    document.addEventListener('visibilitychange', handleFocusOrRollover);
+
+    // Periodic check every 30 seconds for seamless midnight day rollover
+    const intervalId = setInterval(handleFocusOrRollover, 30000);
 
     return () => {
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleFocus);
+      window.removeEventListener('focus', handleFocusOrRollover);
+      document.removeEventListener('visibilitychange', handleFocusOrRollover);
+      clearInterval(intervalId);
     };
   }, []);
 
@@ -185,7 +214,11 @@ export default function App() {
     const updated = tasks.map(t => {
       if (t.id === id) {
         isCompleting = !t.completed;
-        return { ...t, completed: isCompleting };
+        return {
+          ...t,
+          completed: isCompleting,
+          completedAt: isCompleting ? new Date().toISOString() : undefined
+        };
       }
       return t;
     });
